@@ -10,34 +10,31 @@ const PORT = process.env.PORT || 3000;
 const APP_PIN = process.env.APP_PIN || '1234';
 const ESP_API_KEY = process.env.ESP_API_KEY || 'clave_esp32_segura';
 
-// Estado centralizado en memoria (se sincroniza con la memoria NVS del ESP32 Central)
 let systemState = {
   zonas: {
-    sala: true,     // Puerta principal (SW-420)
-    cochera: true,  // Portón levadizo (SW-420 + LD2410C)
-    patio: true     // Portón patio (SW-420 + LD2410C)
+    sala: true,
+    cochera: true,
+    patio: true
   },
   modoSilencio: false,
   duracionSirenaSeg: 15,
+  horario: {
+    activo: false,
+    horaEncendido: '22:00', // Hora en que el sistema se activa automáticamente
+    horaApagado: '06:30'    // Hora en que el sistema se desactiva automáticamente
+  },
+  sistemaEnHorarioActivo: true,
   sirenaActiva: false,
-  comandoPendiente: null, // 'APAGAR_SIRENA' | 'TEST_SIRENA' | null
-  configVersion: 1,       // Incrementa cuando la app cambia algo para que el ESP32 lo aplique
+  comandoPendiente: null,
+  configVersion: 1,
   ultimoLatidoEsp32: null,
-  historial: []           // Últimas 30 alertas
+  historial: []
 };
 
-// Tokens de Expo Go registrados (Set para evitar duplicados)
 const expoPushTokens = new Set();
+const ultimoEnvioPushPorZona = { sala: 0, cochera: 0, patio: 0 };
+const COOLDOWN_PUSH_MS = 25000;
 
-// Control de enfriamiento (cooldown) por zona para evitar spam de notificaciones
-const ultimoEnvioPushPorZona = {
-  sala: 0,
-  cochera: 0,
-  patio: 0
-};
-const COOLDOWN_PUSH_MS = 25000; // 25 segundos entre alertas push de la misma zona
-
-// --- MIDDLEWARES DE SEGURIDAD ---
 function verificarPinApp(req, res, next) {
   const pin = req.headers['x-pin'] || req.body?.pin;
   if (pin !== APP_PIN) {
@@ -54,7 +51,6 @@ function verificarEsp32(req, res, next) {
   next();
 }
 
-// --- FUNCIÓN DE ENVÍO DE NOTIFICACIONES PUSH A EXPO ---
 async function enviarNotificacionExpo(titulo, cuerpo, datosExtra = {}) {
   if (expoPushTokens.size === 0) return;
 
@@ -68,7 +64,7 @@ async function enviarNotificacionExpo(titulo, cuerpo, datosExtra = {}) {
   }));
 
   try {
-    const response = await fetch('https://exp.host/--/api/v2/push/send', {
+    await fetch('https://exp.host/--/api/v2/push/send', {
       method: 'POST',
       headers: {
         Accept: 'application/json',
@@ -77,19 +73,15 @@ async function enviarNotificacionExpo(titulo, cuerpo, datosExtra = {}) {
       },
       body: JSON.stringify(mensajes)
     });
-    const result = await response.json();
-    console.log('Push enviado:', JSON.stringify(result));
   } catch (err) {
     console.error('Error enviando push a Expo:', err.message);
   }
 }
 
-// --- RUTAS PÚBLICAS / HEALTHCHECK ---
 app.get('/health', (req, res) => {
   res.json({ ok: true, status: 'online', timestamp: new Date().toISOString() });
 });
 
-// --- RUTAS PARA LA APP MÓVIL (EXPO GO) ---
 app.post('/api/auth/login', (req, res) => {
   const { pin } = req.body;
   if (pin === APP_PIN) {
@@ -102,7 +94,6 @@ app.post('/api/push-token', verificarPinApp, (req, res) => {
   const { token } = req.body;
   if (token && token.startsWith('ExponentPushToken')) {
     expoPushTokens.add(token);
-    console.log('Token Expo registrado:', token);
     return res.json({ ok: true, totalTokens: expoPushTokens.size });
   }
   return res.status(400).json({ ok: false, error: 'Token Expo inválido' });
@@ -112,7 +103,7 @@ app.get('/api/state', verificarPinApp, (req, res) => {
   const ahora = Date.now();
   const espOnline =
     systemState.ultimoLatidoEsp32 !== null &&
-    ahora - systemState.ultimoLatidoEsp32 < 20000; // Online si reportó hace menos de 20s
+    ahora - systemState.ultimoLatidoEsp32 < 20000;
 
   res.json({
     ok: true,
@@ -122,7 +113,7 @@ app.get('/api/state', verificarPinApp, (req, res) => {
 });
 
 app.post('/api/config', verificarPinApp, (req, res) => {
-  const { zonas, modoSilencio, duracionSirenaSeg, comando } = req.body;
+  const { zonas, modoSilencio, duracionSirenaSeg, horario, comando } = req.body;
 
   if (zonas) {
     systemState.zonas = { ...systemState.zonas, ...zonas };
@@ -130,8 +121,20 @@ app.post('/api/config', verificarPinApp, (req, res) => {
   if (typeof modoSilencio === 'boolean') {
     systemState.modoSilencio = modoSilencio;
   }
-  if (typeof duracionSirenaSeg === 'number' && duracionSirenaSeg >= 3 && duracionSirenaSeg <= 120) {
+  if (typeof duracionSirenaSeg === 'number' && duracionSirenaSeg >= 3 && duracionSirenaSeg <= 180) {
     systemState.duracionSirenaSeg = duracionSirenaSeg;
+  }
+  if (horario && typeof horario === 'object') {
+    if (typeof horario.activo === 'boolean') {
+      systemState.horario.activo = horario.activo;
+    }
+    const regexHora = /^([01]\d|2[0-3]):([0-5]\d)$/;
+    if (typeof horario.horaEncendido === 'string' && regexHora.test(horario.horaEncendido)) {
+      systemState.horario.horaEncendido = horario.horaEncendido;
+    }
+    if (typeof horario.horaApagado === 'string' && regexHora.test(horario.horaApagado)) {
+      systemState.horario.horaApagado = horario.horaApagado;
+    }
   }
   if (comando === 'APAGAR_SIRENA' || comando === 'TEST_SIRENA') {
     systemState.comandoPendiente = comando;
@@ -144,47 +147,51 @@ app.post('/api/config', verificarPinApp, (req, res) => {
   res.json({ ok: true, state: systemState });
 });
 
-// --- RUTAS PARA EL ESP32 CENTRAL (MAESTRO) ---
-
-// 1. Sincronización periódica (cada 3-5 segundos) y keep-alive
+// --- RUTAS PARA EL ESP32 CENTRAL ---
 app.post('/api/esp32/sync', verificarEsp32, (req, res) => {
-  const { sirenaActiva, zonasNvs, modoSilencioNvs, inicializando } = req.body;
+  const {
+    sirenaActiva,
+    sistemaEnHorarioActivo,
+    zonasNvs,
+    modoSilencioNvs,
+    duracionSirenaNvs,
+    horarioNvs,
+    inicializando
+  } = req.body;
 
   systemState.ultimoLatidoEsp32 = Date.now();
 
-  // Si el ESP32 acaba de reiniciar tras un corte de luz, recupera su estado NVS
+  // Recuperar configuración guardada en NVS si el ESP32 reinició
   if (inicializando && zonasNvs) {
     systemState.zonas = zonasNvs;
-    if (typeof modoSilencioNvs === 'boolean') {
-      systemState.modoSilencio = modoSilencioNvs;
-    }
+    if (typeof modoSilencioNvs === 'boolean') systemState.modoSilencio = modoSilencioNvs;
+    if (typeof duracionSirenaNvs === 'number') systemState.duracionSirenaSeg = duracionSirenaNvs;
+    if (horarioNvs) systemState.horario = { ...systemState.horario, ...horarioNvs };
   }
 
   if (typeof sirenaActiva === 'boolean') {
     systemState.sirenaActiva = sirenaActiva;
   }
+  if (typeof sistemaEnHorarioActivo === 'boolean') {
+    systemState.sistemaEnHorarioActivo = sistemaEnHorarioActivo;
+  }
 
-  // Enviamos al ESP32 la configuración actual y cualquier comando inmediato pendiente
   const respuesta = {
     ok: true,
     configVersion: systemState.configVersion,
     zonas: systemState.zonas,
     modoSilencio: systemState.modoSilencio,
     duracionSirenaSeg: systemState.duracionSirenaSeg,
+    horario: systemState.horario,
     comando: systemState.comandoPendiente
   };
 
-  // Limpiamos el comando de un solo uso tras entregarlo al ESP32
   systemState.comandoPendiente = null;
-
   res.json(respuesta);
 });
 
-// 2. Reporte inmediato de intrusión / detección desde cualquier nodo
 app.post('/api/esp32/alert', verificarEsp32, async (req, res) => {
   const { zona, sensor, detalle, sirenaDisparada } = req.body;
-  // zona: 'sala' | 'cochera' | 'patio'
-  // sensor: 'vibracion' | 'radar'
 
   systemState.ultimoLatidoEsp32 = Date.now();
   if (typeof sirenaDisparada === 'boolean') {
@@ -211,13 +218,11 @@ app.post('/api/esp32/alert', verificarEsp32, async (req, res) => {
     fechaHora: new Date().toLocaleString('es-PE', { timeZone: 'America/Lima' })
   };
 
-  // Guardar en historial (máximo 30 registros recientes)
   systemState.historial.unshift(evento);
   if (systemState.historial.length > 30) {
     systemState.historial.pop();
   }
 
-  // Verificar cooldown para enviar notificación push sin saturar el teléfono
   const ahora = Date.now();
   const ultimoEnvio = ultimoEnvioPushPorZona[zona] || 0;
 
