@@ -23,12 +23,16 @@ let systemState = {
   },
   modoSilencio: false,
   duracionSirenaSeg: 15,
-  horario: {
-    activo: false,
-    horaEncendido: '22:00',
-    horaApagado: '06:30'
+  horarios: {
+    sala: { activo: false, horaEncendido: '22:00', horaApagado: '06:30' },
+    cochera: { activo: true, horaEncendido: '22:00', horaApagado: '06:30' },
+    patio: { activo: false, horaEncendido: '23:00', horaApagado: '06:00' }
   },
-  sistemaEnHorarioActivo: true,
+  horariosActivosAhora: {
+    sala: true,
+    cochera: true,
+    patio: true
+  },
   sirenaActiva: false,
   comandoPendiente: null,
   configVersion: 1,
@@ -102,7 +106,6 @@ app.post('/api/auth/login', (req, res) => {
     return res.status(401).json({ ok: false, error: 'PIN incorrecto' });
   }
 
-  // Limpiar sesiones viejas antes de emitir una nueva
   const ahora = Date.now();
   for (const [t, exp] of activeSessions.entries()) {
     if (ahora > exp) activeSessions.delete(t);
@@ -149,7 +152,7 @@ app.get('/api/state', verificarSesionApp, (req, res) => {
 });
 
 app.post('/api/config', verificarSesionApp, (req, res) => {
-  const { zonas, modoSilencio, duracionSirenaSeg, horario, comando } = req.body;
+  const { zonas, modoSilencio, duracionSirenaSeg, horarios, comando } = req.body;
 
   if (zonas) {
     systemState.zonas = { ...systemState.zonas, ...zonas };
@@ -160,17 +163,21 @@ app.post('/api/config', verificarSesionApp, (req, res) => {
   if (typeof duracionSirenaSeg === 'number' && duracionSirenaSeg >= 3 && duracionSirenaSeg <= 180) {
     systemState.duracionSirenaSeg = duracionSirenaSeg;
   }
-  if (horario && typeof horario === 'object') {
-    if (typeof horario.activo === 'boolean') {
-      systemState.horario.activo = horario.activo;
-    }
+  if (horarios && typeof horarios === 'object') {
     const regexHora = /^([01]\d|2[0-3]):([0-5]\d)$/;
-    if (typeof horario.horaEncendido === 'string' && regexHora.test(horario.horaEncendido)) {
-      systemState.horario.horaEncendido = horario.horaEncendido;
-    }
-    if (typeof horario.horaApagado === 'string' && regexHora.test(horario.horaApagado)) {
-      systemState.horario.horaApagado = horario.horaApagado;
-    }
+    ['sala', 'cochera', 'patio'].forEach((z) => {
+      if (horarios[z] && typeof horarios[z] === 'object') {
+        if (typeof horarios[z].activo === 'boolean') {
+          systemState.horarios[z].activo = horarios[z].activo;
+        }
+        if (typeof horarios[z].horaEncendido === 'string' && regexHora.test(horarios[z].horaEncendido)) {
+          systemState.horarios[z].horaEncendido = horarios[z].horaEncendido;
+        }
+        if (typeof horarios[z].horaApagado === 'string' && regexHora.test(horarios[z].horaApagado)) {
+          systemState.horarios[z].horaApagado = horarios[z].horaApagado;
+        }
+      }
+    });
   }
   if (comando === 'APAGAR_SIRENA' || comando === 'TEST_SIRENA') {
     systemState.comandoPendiente = comando;
@@ -187,11 +194,11 @@ app.post('/api/config', verificarSesionApp, (req, res) => {
 app.post('/api/esp32/sync', verificarEsp32, (req, res) => {
   const {
     sirenaActiva,
-    sistemaEnHorarioActivo,
+    horariosActivosAhora,
     zonasNvs,
     modoSilencioNvs,
     duracionSirenaNvs,
-    horarioNvs,
+    horariosNvs,
     inicializando
   } = req.body;
 
@@ -201,14 +208,23 @@ app.post('/api/esp32/sync', verificarEsp32, (req, res) => {
     systemState.zonas = zonasNvs;
     if (typeof modoSilencioNvs === 'boolean') systemState.modoSilencio = modoSilencioNvs;
     if (typeof duracionSirenaNvs === 'number') systemState.duracionSirenaSeg = duracionSirenaNvs;
-    if (horarioNvs) systemState.horario = { ...systemState.horario, ...horarioNvs };
+    if (horariosNvs && typeof horariosNvs === 'object') {
+      ['sala', 'cochera', 'patio'].forEach((z) => {
+        if (horariosNvs[z]) {
+          systemState.horarios[z] = { ...systemState.horarios[z], ...horariosNvs[z] };
+        }
+      });
+    }
   }
 
   if (typeof sirenaActiva === 'boolean') {
     systemState.sirenaActiva = sirenaActiva;
   }
-  if (typeof sistemaEnHorarioActivo === 'boolean') {
-    systemState.sistemaEnHorarioActivo = sistemaEnHorarioActivo;
+  if (horariosActivosAhora && typeof horariosActivosAhora === 'object') {
+    systemState.horariosActivosAhora = {
+      ...systemState.horariosActivosAhora,
+      ...horariosActivosAhora
+    };
   }
 
   const respuesta = {
@@ -217,7 +233,7 @@ app.post('/api/esp32/sync', verificarEsp32, (req, res) => {
     zonas: systemState.zonas,
     modoSilencio: systemState.modoSilencio,
     duracionSirenaSeg: systemState.duracionSirenaSeg,
-    horario: systemState.horario,
+    horarios: systemState.horarios,
     comando: systemState.comandoPendiente
   };
 
@@ -241,7 +257,9 @@ app.post('/api/esp32/alert', verificarEsp32, async (req, res) => {
 
   const nombreLegible = nombresZona[zona] || zona;
   const descripcionSensor =
-    sensor === 'radar' ? 'Presencia humana detectada' : 'Vibración / golpe detectado';
+    sensor === 'presencia' || sensor === 'radar'
+      ? 'Presencia humana detectada'
+      : 'Vibración / golpe detectado';
 
   const evento = {
     id: Date.now().toString(),
