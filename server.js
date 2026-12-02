@@ -1,4 +1,5 @@
 require('dotenv').config();
+const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
 
@@ -9,6 +10,10 @@ app.use(express.json());
 const PORT = process.env.PORT || 3000;
 const APP_PIN = process.env.APP_PIN || '1234';
 const ESP_API_KEY = process.env.ESP_API_KEY || 'clave_esp32_segura';
+const SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutos exactos
+
+// Sesiones activas: Map<token, expiresAtTimestamp>
+const activeSessions = new Map();
 
 let systemState = {
   zonas: {
@@ -20,8 +25,8 @@ let systemState = {
   duracionSirenaSeg: 15,
   horario: {
     activo: false,
-    horaEncendido: '22:00', // Hora en que el sistema se activa automáticamente
-    horaApagado: '06:30'    // Hora en que el sistema se desactiva automáticamente
+    horaEncendido: '22:00',
+    horaApagado: '06:30'
   },
   sistemaEnHorarioActivo: true,
   sirenaActiva: false,
@@ -35,11 +40,19 @@ const expoPushTokens = new Set();
 const ultimoEnvioPushPorZona = { sala: 0, cochera: 0, patio: 0 };
 const COOLDOWN_PUSH_MS = 25000;
 
-function verificarPinApp(req, res, next) {
-  const pin = req.headers['x-pin'] || req.body?.pin;
-  if (pin !== APP_PIN) {
-    return res.status(401).json({ ok: false, error: 'PIN incorrecto' });
+// --- MIDDLEWARES DE SEGURIDAD ---
+function verificarSesionApp(req, res, next) {
+  const token = req.headers['x-session-token'];
+  if (!token || !activeSessions.has(token)) {
+    return res.status(401).json({ ok: false, error: 'Sesión inválida o expirada' });
   }
+
+  const expiresAt = activeSessions.get(token);
+  if (Date.now() > expiresAt) {
+    activeSessions.delete(token);
+    return res.status(401).json({ ok: false, error: 'Sesión expirada (30 min)' });
+  }
+
   next();
 }
 
@@ -82,15 +95,38 @@ app.get('/health', (req, res) => {
   res.json({ ok: true, status: 'online', timestamp: new Date().toISOString() });
 });
 
+// --- LOGIN CON TOKEN TEMPORAL DE 30 MINUTOS ---
 app.post('/api/auth/login', (req, res) => {
   const { pin } = req.body;
-  if (pin === APP_PIN) {
-    return res.json({ ok: true, message: 'Acceso concedido' });
+  if (pin !== APP_PIN) {
+    return res.status(401).json({ ok: false, error: 'PIN incorrecto' });
   }
-  return res.status(401).json({ ok: false, error: 'PIN incorrecto' });
+
+  // Limpiar sesiones viejas antes de emitir una nueva
+  const ahora = Date.now();
+  for (const [t, exp] of activeSessions.entries()) {
+    if (ahora > exp) activeSessions.delete(t);
+  }
+
+  const token = crypto.randomBytes(24).toString('hex');
+  const expiresAt = ahora + SESSION_TTL_MS;
+  activeSessions.set(token, expiresAt);
+
+  return res.json({
+    ok: true,
+    token,
+    expiresAt,
+    message: 'Sesión iniciada por 30 minutos'
+  });
 });
 
-app.post('/api/push-token', verificarPinApp, (req, res) => {
+app.post('/api/auth/logout', (req, res) => {
+  const token = req.headers['x-session-token'];
+  if (token) activeSessions.delete(token);
+  res.json({ ok: true });
+});
+
+app.post('/api/push-token', verificarSesionApp, (req, res) => {
   const { token } = req.body;
   if (token && token.startsWith('ExponentPushToken')) {
     expoPushTokens.add(token);
@@ -99,7 +135,7 @@ app.post('/api/push-token', verificarPinApp, (req, res) => {
   return res.status(400).json({ ok: false, error: 'Token Expo inválido' });
 });
 
-app.get('/api/state', verificarPinApp, (req, res) => {
+app.get('/api/state', verificarSesionApp, (req, res) => {
   const ahora = Date.now();
   const espOnline =
     systemState.ultimoLatidoEsp32 !== null &&
@@ -112,7 +148,7 @@ app.get('/api/state', verificarPinApp, (req, res) => {
   });
 });
 
-app.post('/api/config', verificarPinApp, (req, res) => {
+app.post('/api/config', verificarSesionApp, (req, res) => {
   const { zonas, modoSilencio, duracionSirenaSeg, horario, comando } = req.body;
 
   if (zonas) {
@@ -161,7 +197,6 @@ app.post('/api/esp32/sync', verificarEsp32, (req, res) => {
 
   systemState.ultimoLatidoEsp32 = Date.now();
 
-  // Recuperar configuración guardada en NVS si el ESP32 reinició
   if (inicializando && zonasNvs) {
     systemState.zonas = zonasNvs;
     if (typeof modoSilencioNvs === 'boolean') systemState.modoSilencio = modoSilencioNvs;
