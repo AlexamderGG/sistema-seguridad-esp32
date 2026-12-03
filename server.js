@@ -22,7 +22,7 @@ let systemState = {
     patio: true
   },
   modoSilencio: false,
-  duracionSirenaSeg: 15,
+  duracionSirenaSeg: 1,
   horarios: {
     sala: { activo: false, horaEncendido: '22:00', horaApagado: '06:30' },
     cochera: { activo: true, horaEncendido: '22:00', horaApagado: '06:30' },
