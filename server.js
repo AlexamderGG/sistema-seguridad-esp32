@@ -160,7 +160,7 @@ app.post('/api/config', verificarSesionApp, (req, res) => {
   if (typeof modoSilencio === 'boolean') {
     systemState.modoSilencio = modoSilencio;
   }
-  if (typeof duracionSirenaSeg === 'number' && duracionSirenaSeg >= 3 && duracionSirenaSeg <= 180) {
+  if (typeof duracionSirenaSeg === 'number' && duracionSirenaSeg >= 0 && duracionSirenaSeg <= 180) {
     systemState.duracionSirenaSeg = duracionSirenaSeg;
   }
   if (horarios && typeof horarios === 'object') {
