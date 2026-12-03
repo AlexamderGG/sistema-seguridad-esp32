@@ -12,7 +12,6 @@ const APP_PIN = process.env.APP_PIN || '1234';
 const ESP_API_KEY = process.env.ESP_API_KEY || 'clave_esp32_segura';
 const SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutos exactos
 
-// Sesiones activas: Map<token, expiresAtTimestamp>
 const activeSessions = new Map();
 
 let systemState = {
@@ -22,6 +21,7 @@ let systemState = {
     patio: true
   },
   modoSilencio: false,
+  sirenaEnPresencia: false,
   duracionSirenaSeg: 1,
   horarios: {
     sala: { activo: false, horaEncendido: '22:00', horaApagado: '06:30' },
@@ -42,9 +42,8 @@ let systemState = {
 
 const expoPushTokens = new Set();
 const ultimoEnvioPushPorZona = { sala: 0, cochera: 0, patio: 0 };
-const COOLDOWN_PUSH_MS = 25000;
+const COOLDOWN_PUSH_MS = 14000;
 
-// --- MIDDLEWARES DE SEGURIDAD ---
 function verificarSesionApp(req, res, next) {
   const token = req.headers['x-session-token'];
   if (!token || !activeSessions.has(token)) {
@@ -99,7 +98,6 @@ app.get('/health', (req, res) => {
   res.json({ ok: true, status: 'online', timestamp: new Date().toISOString() });
 });
 
-// --- LOGIN CON TOKEN TEMPORAL DE 30 MINUTOS ---
 app.post('/api/auth/login', (req, res) => {
   const { pin } = req.body;
   if (pin !== APP_PIN) {
@@ -152,13 +150,23 @@ app.get('/api/state', verificarSesionApp, (req, res) => {
 });
 
 app.post('/api/config', verificarSesionApp, (req, res) => {
-  const { zonas, modoSilencio, duracionSirenaSeg, horarios, comando } = req.body;
+  const {
+    zonas,
+    modoSilencio,
+    sirenaEnPresencia,
+    duracionSirenaSeg,
+    horarios,
+    comando
+  } = req.body;
 
   if (zonas) {
     systemState.zonas = { ...systemState.zonas, ...zonas };
   }
   if (typeof modoSilencio === 'boolean') {
     systemState.modoSilencio = modoSilencio;
+  }
+  if (typeof sirenaEnPresencia === 'boolean') {
+    systemState.sirenaEnPresencia = sirenaEnPresencia;
   }
   if (typeof duracionSirenaSeg === 'number' && duracionSirenaSeg >= 0 && duracionSirenaSeg <= 180) {
     systemState.duracionSirenaSeg = duracionSirenaSeg;
@@ -190,13 +198,13 @@ app.post('/api/config', verificarSesionApp, (req, res) => {
   res.json({ ok: true, state: systemState });
 });
 
-// --- RUTAS PARA EL ESP32 CENTRAL ---
 app.post('/api/esp32/sync', verificarEsp32, (req, res) => {
   const {
     sirenaActiva,
     horariosActivosAhora,
     zonasNvs,
     modoSilencioNvs,
+    sirenaEnPresenciaNvs,
     duracionSirenaNvs,
     horariosNvs,
     inicializando
@@ -207,6 +215,7 @@ app.post('/api/esp32/sync', verificarEsp32, (req, res) => {
   if (inicializando && zonasNvs) {
     systemState.zonas = zonasNvs;
     if (typeof modoSilencioNvs === 'boolean') systemState.modoSilencio = modoSilencioNvs;
+    if (typeof sirenaEnPresenciaNvs === 'boolean') systemState.sirenaEnPresencia = sirenaEnPresenciaNvs;
     if (typeof duracionSirenaNvs === 'number') systemState.duracionSirenaSeg = duracionSirenaNvs;
     if (horariosNvs && typeof horariosNvs === 'object') {
       ['sala', 'cochera', 'patio'].forEach((z) => {
@@ -232,6 +241,7 @@ app.post('/api/esp32/sync', verificarEsp32, (req, res) => {
     configVersion: systemState.configVersion,
     zonas: systemState.zonas,
     modoSilencio: systemState.modoSilencio,
+    sirenaEnPresencia: systemState.sirenaEnPresencia,
     duracionSirenaSeg: systemState.duracionSirenaSeg,
     horarios: systemState.horarios,
     comando: systemState.comandoPendiente
@@ -281,7 +291,7 @@ app.post('/api/esp32/alert', verificarEsp32, async (req, res) => {
 
   if (ahora - ultimoEnvio > COOLDOWN_PUSH_MS) {
     ultimoEnvioPushPorZona[zona] = ahora;
-    const estadoSirenaTexto = sirenaDisparada ? '🔊 Sirena activada' : '🔕 Modo silencio';
+    const estadoSirenaTexto = sirenaDisparada ? '🔊 Sirena activada' : '📲 Solo notificación';
     await enviarNotificacionExpo(
       `🚨 Alerta en ${nombreLegible}`,
       `${evento.detalle} • ${estadoSirenaTexto}`,
