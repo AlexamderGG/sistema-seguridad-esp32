@@ -74,6 +74,7 @@ async function enviarNotificacionExpo(titulo, cuerpo, datosExtra = {}) {
     to: token,
     sound: 'default',
     priority: 'high',
+    channelId: 'alertas-alarma',
     title: titulo,
     body: cuerpo,
     data: datosExtra
